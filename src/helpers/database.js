@@ -229,7 +229,7 @@ function resolveActionFields(kind, fields) {
 
 function toActionItem(row) {
   if (!row) return null;
-  let sections = null;
+  let sections;
   try {
     sections = row.sections ? JSON.parse(row.sections) : null;
   } catch {
@@ -797,8 +797,8 @@ class DatabaseManager {
 
   // Another local account has used this device if it signed in here or owns
   // anything here.
-  hasOtherAccountRows() {
-    if (!this.activeAccountId) return false;
+  hasOtherAccountRows(accountId = this.activeAccountId) {
+    if (!accountId) return false;
     const tables = [...ACCOUNT_OWNED_TABLES, "device_accounts"];
     return Boolean(
       this.db
@@ -807,7 +807,7 @@ class DatabaseManager {
             .map((table) => `SELECT 1 FROM ${table} WHERE account_id != ?`)
             .join(" UNION ALL ")} LIMIT 1`
         )
-        .get(...tables.map(() => this.activeAccountId))
+        .get(...tables.map(() => accountId))
     );
   }
 
@@ -6247,9 +6247,17 @@ class DatabaseManager {
     }
   }
 
-  deleteAccountData(accountId) {
+  // Remote deletion can sign the user out before local cleanup runs.
+  _signedOutAfterDeletion(remoteDeletionConfirmed) {
+    return remoteDeletionConfirmed === true && this.activeAccountId === null;
+  }
+
+  deleteAccountData(accountId, { remoteDeletionConfirmed = false } = {}) {
     if (!this.db) throw new Error("Database not initialized");
-    if (!accountId || accountId !== this.activeAccountId) {
+    if (
+      !accountId ||
+      (accountId !== this.activeAccountId && !this._signedOutAfterDeletion(remoteDeletionConfirmed))
+    ) {
       throw new Error("Account deletion must match the active account scope");
     }
 
@@ -6283,7 +6291,7 @@ class DatabaseManager {
     // The account's own history, chats, words and snippets, in every space. Rows
     // from before attribution are the account's too if nobody else used this
     // device; otherwise they may be someone else's, and stay.
-    const legacyRowsAreOwned = !this.hasOtherAccountRows();
+    const legacyRowsAreOwned = !this.hasOtherAccountRows(accountId);
     const owned = (tableName) =>
       legacyRowsAreOwned
         ? `(account_id = ? OR (account_id IS NULL AND ${tableName}.legacy_unattributed != 0))`
@@ -8114,6 +8122,14 @@ class DatabaseManager {
     if (!this.db) throw new Error("Database not initialized");
     const field = ["folder_id", "space_id", "account_id"].find((key) => key in filter);
     if (!field) throw new Error("Missing note deletion scope");
+    if (field === "account_id" && this._signedOutAfterDeletion(filter.remoteDeletionConfirmed)) {
+      return this.db
+        .prepare(
+          `SELECT notes.* FROM notes JOIN spaces ON spaces.id = notes.space_id
+           WHERE spaces.kind = 'private' AND notes.account_id = ?`
+        )
+        .all(filter.account_id);
+    }
     const accountScope = this._accountScopeCondition("notes");
     return this.db
       .prepare(`SELECT notes.* FROM notes WHERE notes.${field} = ? AND ${accountScope.sql}`)
@@ -8771,7 +8787,6 @@ class DatabaseManager {
       if (!this.db) throw new Error("Database not initialized");
       return this.db.transaction(() => {
         let note = null;
-        let space = null;
         let folder = null;
 
         if (noteId != null) {
@@ -8784,10 +8799,7 @@ class DatabaseManager {
             }
           }
         }
-        if (spaceId != null) {
-          space = this.getSpace(spaceId);
-          if (!space) return null;
-        }
+        if (spaceId != null && !this.getSpace(spaceId)) return null;
         if (folderId != null) {
           folder = this._getFolderInAccountScope(folderId);
           if (!folder || folder.deleted_at || !this.getSpace(folder.space_id)) return null;
