@@ -8,11 +8,10 @@ const {
   isWavFormat,
   parseWavFormat,
   isPcm16Mono16kWav,
-  convertToWav,
+  convertBufferToWav,
   wavToFloat32Samples,
   computeFloat32RMS,
 } = require("./ffmpegUtils");
-const { getSafeTempDir } = require("./safeTempDir");
 const { createAbortError } = require("./abortError");
 const ParakeetWsServer = require("./parakeetWsServer");
 const { splitAtPauses } = require("./parakeetSegmentation");
@@ -128,7 +127,7 @@ class ParakeetServerManager {
   }
 
   async _ensureWav(audioBuffer) {
-    if (isPcm16Mono16kWav(audioBuffer)) return { wavBuffer: audioBuffer, filesToCleanup: [] };
+    if (isPcm16Mono16kWav(audioBuffer)) return audioBuffer;
     const format = parseWavFormat(audioBuffer);
     if (format) debugLogger.debug("WAV input needs normalization", { format });
 
@@ -139,20 +138,8 @@ class ParakeetServerManager {
       );
     }
 
-    const tempDir = getSafeTempDir();
-    const timestamp = Date.now();
-    const tempInputPath = path.join(tempDir, `parakeet-input-${timestamp}.webm`);
-    const tempWavPath = path.join(tempDir, `parakeet-${timestamp}.wav`);
-
-    fs.writeFileSync(tempInputPath, audioBuffer, { mode: 0o600 });
-
-    const inputStats = fs.statSync(tempInputPath);
-    debugLogger.debug("Converting audio to WAV", { inputSize: inputStats.size });
-
-    await convertToWav(tempInputPath, tempWavPath, { sampleRate: 16000, channels: 1 });
-
-    const wavBuffer = fs.readFileSync(tempWavPath);
-    return { wavBuffer, filesToCleanup: [tempInputPath, tempWavPath] };
+    debugLogger.debug("Converting audio to WAV", { inputSize: audioBuffer.length });
+    return convertBufferToWav(audioBuffer);
   }
 
   async transcribe(audioBuffer, options = {}) {
@@ -193,11 +180,8 @@ class ParakeetServerManager {
     throwIfAborted();
 
     const releaseTranscription = this.wsServer.reserveTranscription();
-    let filesToCleanup = [];
     try {
-      const wav = await this._ensureWav(audioBuffer);
-      const { wavBuffer } = wav;
-      filesToCleanup = wav.filesToCleanup;
+      const wavBuffer = await this._ensureWav(audioBuffer);
       throwIfAborted();
       const runtime = getModelRuntime(modelName);
       // Awaiting unconditionally also covers a startup's warm-up completion.
@@ -292,22 +276,6 @@ class ParakeetServerManager {
         : { text, elapsed };
     } finally {
       releaseTranscription();
-      this._cleanupFiles(filesToCleanup);
-    }
-  }
-
-  _cleanupFiles(filePaths) {
-    for (const filePath of filePaths) {
-      try {
-        if (fs.existsSync(filePath)) {
-          fs.unlinkSync(filePath);
-        }
-      } catch (err) {
-        debugLogger.warn("Failed to cleanup temp audio file", {
-          path: filePath,
-          error: err.message,
-        });
-      }
     }
   }
 
