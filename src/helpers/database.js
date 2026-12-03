@@ -12768,6 +12768,8 @@ class DatabaseManager {
       const serverOwnedChildren =
         "SELECT id FROM notes WHERE folder_id = ? AND (deleted_at IS NOT NULL OR (sync_status = 'synced' AND cloud_id IS NOT NULL))";
       const result = this.db.transaction(() => {
+        // Other accounts' notes are not this account's to fork or delete.
+        const releasedNotes = this._releaseOutOfScopeChildNotes(id);
         const unfiledNotes = this._unfileNotesWithoutFolderLink(folder);
         const preservedIds = this.db
           .prepare(`SELECT id FROM notes WHERE folder_id = ? AND ${NOTE_HAS_UNSENT_WORK}`)
@@ -12828,6 +12830,7 @@ class DatabaseManager {
           relocatedNotes,
           unfiledNotes,
           deletedNoteIds,
+          releasedNotes,
         };
       })();
       return { success: true, ...result };
