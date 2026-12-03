@@ -666,8 +666,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
   getPlatform: () => process.platform,
 
   // Cleanup function
-  cleanupApp: () => ipcRenderer.invoke("cleanup-app"),
-  relaunchApp: () => ipcRenderer.invoke("relaunch-app"),
+  cleanupApp: (expectedGeneration) => ipcRenderer.invoke("cleanup-app", expectedGeneration),
+  relaunchApp: (expectedGeneration) => ipcRenderer.invoke("relaunch-app", expectedGeneration),
   updateHotkey: (hotkey) => ipcRenderer.invoke("update-hotkey", hotkey),
   setHotkeyListeningMode: (enabled) => ipcRenderer.invoke("set-hotkey-listening-mode", enabled),
   getHotkeyModeInfo: (hotkey) => ipcRenderer.invoke("get-hotkey-mode-info", hotkey),
@@ -935,7 +935,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
   resumeMediaPlayback: () => ipcRenderer.invoke("resume-media-playback"),
   getModelCacheRoot: () => ipcRenderer.invoke("get-model-cache-root"),
   openWhisperModelsFolder: () => ipcRenderer.invoke("open-whisper-models-folder"),
-  authClearSession: () => ipcRenderer.invoke("auth-clear-session"),
+  authClearSession: (expectedGeneration) =>
+    ipcRenderer.invoke("auth-clear-session", expectedGeneration),
   authGetToken: () => ipcRenderer.invoke("auth-get-token"),
   authGetTokenState: () => ipcRenderer.invoke("auth-get-token-state"),
   authSetToken: (token, expectedGeneration) =>
@@ -1629,8 +1630,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke("db-shared-dictionary-apply-hides", workspaceId, change),
   replaceSharedDictionaryHides: (workspaceId, hidden) =>
     ipcRenderer.invoke("db-shared-dictionary-replace-hides", workspaceId, hidden),
-  clearSharedDictionary: (workspaceId) =>
-    ipcRenderer.invoke("db-shared-dictionary-clear", workspaceId),
+  clearSharedDictionary: (workspaceId, expectedGeneration) =>
+    ipcRenderer.invoke("db-shared-dictionary-clear", workspaceId, expectedGeneration),
   pruneSharedDictionary: (keepWorkspaceIds) =>
     ipcRenderer.invoke("db-shared-dictionary-prune", keepWorkspaceIds),
   setSharedDictionaryHints: (promptHints, hotwordHints) =>
