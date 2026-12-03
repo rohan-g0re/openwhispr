@@ -1,0 +1,22 @@
+# Runtime data of the deployed tools. Only source and docs belong in the repo.
+*.log
+*.log.*
+state.json
+state.json.tmp
+config.json
+PAUSED
+*.lock
+.~lock.*
+tmp/
+md/
+archive-md/
+backup/
+empty-cwd/
+*.md.bak
+*.bak
+*.install-tmp.*
+__pycache__/
+*.pyc
+.DS_Store
+# meeting output, if a test run ever writes here
+*.docx
