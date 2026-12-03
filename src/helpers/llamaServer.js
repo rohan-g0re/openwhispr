@@ -492,18 +492,13 @@ class LlamaServerManager {
     if (process.platform === "darwin") {
       // The metal binary is always the bundled pin, so it never rejects the draft flags.
       const args = [...baseArgs, "--n-gpu-layers", String(options.gpuLayers ?? 99), ...draftArgs];
-      try {
-        await this._startWithBinary(
-          binaryPaths.default,
-          args,
-          this._buildEnv(binaryPaths.default),
-          STARTUP_TIMEOUT_MS,
-          options.startupSignal
-        );
-      } catch (err) {
-        if (err?.portOwnerUnverified) await this._killCurrentProcess();
-        throw err;
-      }
+      await this._startWithBinary(
+        binaryPaths.default,
+        args,
+        this._buildEnv(binaryPaths.default),
+        STARTUP_TIMEOUT_MS,
+        options.startupSignal
+      );
       this.activeBackend = "metal";
       this.activeDraftModelPath = this.draftModelPath;
     } else {
@@ -617,10 +612,7 @@ class LlamaServerManager {
         options.startupSignal?.throwIfAborted();
         if (err?.code === "LOCAL_MODEL_CANCELLED") throw err;
         // No other backend changes a port whose listener the OS couldn't name
-        if (err?.portOwnerUnverified) {
-          await this._killCurrentProcess();
-          throw err;
-        }
+        if (err?.portOwnerUnverified) throw err;
         lastError = err;
         // A binary the OS refuses to launch (e.g. Smart App Control blocking
         // an unsigned Vulkan pack) fails the same way for every arg variant;
@@ -635,7 +627,6 @@ class LlamaServerManager {
           debugLogger.warn(`${rung.name} backend failed, falling back to ${next.name}`, {
             error: err.message,
           });
-          await this._killCurrentProcess();
           this.port = await this.findAvailablePort();
         }
       }
@@ -670,12 +661,12 @@ class LlamaServerManager {
   }
 
   _startWithBinary(binaryPath, args, env, timeoutMs, startupSignal) {
+    let child;
     return new Promise((resolve, reject) => {
       debugLogger.debug("Spawning llama-server", { binary: binaryPath, port: this.port, args });
 
       startupSignal?.throwIfAborted();
       assertLocalModelOperation(this);
-      let child;
       try {
         child = spawn(binaryPath, args, {
           stdio: ["ignore", "pipe", "pipe"],
@@ -804,6 +795,13 @@ class LlamaServerManager {
 
       // Let an asynchronous spawn error classify the launch failure before the first probe.
       setImmediate(poll);
+    }).catch(async (error) => {
+      // No idle timer is armed until startup succeeds. Reap every failed
+      // attempt, including the last backend, unless stop already owns it.
+      if (child && this.process === child && !this.stopPromise && !startupSignal?.aborted) {
+        await this._killCurrentProcess();
+      }
+      throw error;
     });
   }
 
