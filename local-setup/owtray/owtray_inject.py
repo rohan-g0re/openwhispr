@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import signal
 import socket
 import struct
@@ -321,6 +322,16 @@ def with_app(fn):
 
 
 # ---------------------------------------------------------------- payload delivery
+def payload_version():
+    """PAYLOAD_VERSION of the payload on disk, so an updated payload is re-injected."""
+    try:
+        with open(PAYLOAD) as f:
+            m = re.search(r"const PAYLOAD_VERSION = (\d+);", f.read())
+        return int(m.group(1)) if m else None
+    except OSError:
+        return None
+
+
 def tray_instances(cdp):
     proto = cdp.evaluate("process.mainModule.require('./src/helpers/tray').prototype", by_value=False)
     arr = cdp.call("Runtime.queryObjects", {"prototypeObjectId": proto["objectId"]})["objects"]
@@ -348,7 +359,8 @@ def cmd_run(force=False):
     pid, lstart, exe, uptime = proc
     key = "%d|%s" % (pid, lstart)
     state = load_json(STATE, {})
-    if not force and state.get("injectedKey") == key:
+    if not force and state.get("injectedKey") == key and (
+            state.get("refused") or state.get("payloadVersion") == payload_version()):
         return 0
     if uptime < MIN_UPTIME_S:
         return 0
@@ -389,6 +401,7 @@ def cmd_run(force=False):
         state.update({"injectedKey": key, "injectedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
                       "version": version, "payloadVersion": result.get("payloadVersion")})
         state.pop("failures", None)
+        state.pop("refused", None)
     elif isinstance(result, dict) and result.get("retry"):
         pass  # app not ready yet; try next tick
     else:

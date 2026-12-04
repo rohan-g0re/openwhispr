@@ -7,7 +7,7 @@ upstream file is modified, so the fork can be synced with upstream without confl
 
 | Tool | What it does |
 |------|--------------|
-| [`owtray/`](owtray/README.md) | Makes the tray (menu-bar) item **Start meeting recording** start a meeting without opening any OpenWhispr window, and turns it into **Stop meeting recording** while a meeting records. |
+| [`owtray/`](owtray/README.md) | Makes the tray (menu-bar) item **Start meeting recording** start a meeting without opening any OpenWhispr window, and turns it into **Stop meeting recording** while a meeting records. Adds a **Start meeting** button next to **Take notes** on the "meeting detected" popup, which starts the same recording with every window kept hidden. |
 | [`owminutes/`](owminutes/README.md) | After a meeting ends, writes full meeting notes (Summary, Decisions, Next steps, chronological Details, in the layout of Google Meet's Gemini notes) as a `.docx`, using your own Claude Code login, and puts the same notes into the meeting note's **AI Summary** tab in OpenWhispr. |
 
 Each tool's README has the full detail. This page covers what they need, how to install
@@ -15,8 +15,9 @@ them, how they fit together and what they can't do.
 
 ## Why
 
-- OpenWhispr 1.12.2's tray item for meetings brings up the app's window. owtray lets a
-  meeting be started and stopped from the menu bar alone.
+- OpenWhispr 1.12.2's tray item for meetings brings up the app's window, and so does
+  **Take notes** on its meeting-detected popup. owtray lets a meeting be started from
+  the menu bar or the popup, and stopped from the menu bar, without any window.
 - OpenWhispr's own AI summaries need a language model configured inside the app. owminutes
   writes the notes with the Claude Code CLI you are already signed in to, without any model
   set up in OpenWhispr, and keeps a Word copy outside the app.
@@ -25,12 +26,14 @@ them, how they fit together and what they can't do.
 
 ```
 tray: Start meeting recording   (owtray; same app function the window uses, window kept hidden)
+  or popup: Start meeting       (owtray; same start as the popup's Take notes, window kept hidden)
         │
         ▼
 OpenWhispr records and transcribes; the meeting is a note in
 ~/Library/Application Support/open-whispr/transcriptions.db (saved every ~30 s while recording)
         │
 tray: Stop meeting recording    (owtray; same stop call as the note editor's Stop button)
+  or OpenWhispr's own auto-end  (meeting app releases the mic, long silence, or the app quits)
         │
         ▼
 owminutes LaunchAgent (every 2 min): reads a private copy of the db; a meeting note whose
@@ -137,7 +140,8 @@ into OpenWhispr notes, or anything of OpenWhispr's.
 ## Known limits
 
 - **Version pin (owtray).** owtray hooks app internals (the tray manager, window manager
-  and meeting engine of the main process, plus a renderer bundle file for Stop). It injects
+  and meeting engine of the main process, a renderer bundle file for Stop, and the
+  popup card's layout for the Start meeting button). It injects
   only into 1.12.2. After an OpenWhispr update, the tray falls back to the stock behaviour
   and `owtray.log` says the version was not tested. `allowUntestedVersions: true` lets it
   try; the payload still checks every function and property it hooks and changes nothing if

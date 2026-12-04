@@ -2,13 +2,14 @@
 // with `this` = array of live TrayManager instances and one argument `cfg`.
 // Ops: install | uninstall | info | call. It changes nothing unless every check passes.
 async function owtrayPayload(cfg) {
-  const PAYLOAD_VERSION = 1;
+  const PAYLOAD_VERSION = 2;
   const KEY = Symbol.for("owtray");
   const HIDDEN = Symbol.for("owtray.hiddenStart");
   const req = (m) => process.mainModule.require(m);
   const fs = req("fs");
   const path = req("path");
   const { app, Notification } = req("electron");
+  const crypto = req("crypto");
   const prev = globalThis[KEY];
   const logPath = cfg.logPath || (prev && prev.logPath);
 
@@ -44,6 +45,7 @@ async function owtrayPayload(cfg) {
       trayManagers: this.length, recording: !!(eng && eng._recordingSession),
       recordingNoteId: eng && eng._recordingSession ? eng._recordingSession.noteId : null,
       pendingStart: !!(prev && prev.pendingStart), pendingStop: !!(prev && prev.pendingStop),
+      popupFeature: !!(prev && prev.popupEnabled), popupOpen: !!(wm && wm.notificationWindow && !wm.notificationWindow.isDestroyed()),
       windows: BrowserWindow.getAllWindows().map((w) => ({ id: w.id, title: w.getTitle(), visible: w.isVisible(), focused: w.isFocused() })),
       template,
     });
@@ -106,10 +108,21 @@ async function owtrayPayload(cfg) {
     return { ok: false, refused: "structure", missing };
   }
 
+  // Popup ("meeting detected" card) internals. Optional: if any is missing the
+  // popup is left exactly as the app draws it and only the tray part installs.
+  const popupMissing = [];
+  for (const n of ["showMeetingNotification", "dismissMeetingNotification", "isMeetingNotificationOwner"])
+    if (typeof wm[n] !== "function") popupMissing.push("windowManager." + n);
+  if (typeof eng.handleNotificationResponse !== "function") popupMissing.push("engine.handleNotificationResponse");
+  if (!("notificationWindow" in wm) || !("_meetingNotificationOwner" in wm)) popupMissing.push("windowManager.notificationWindow/_meetingNotificationOwner");
+  if (popupMissing.length) log("popup internals differ; 'Start meeting' button not added (tray part still installs)", { missing: popupMissing });
+
   // ------------------------------------------------------------------ state
   const S = {
     payloadVersion: PAYLOAD_VERSION, version, logPath, tm, wm, eng, active: true,
     pendingStart: null, pendingStop: null, hiddenUntil: 0, snapSkipped: false,
+    popupEnabled: popupMissing.length === 0, popupHidden: null,
+    popupNonce: crypto.randomBytes(16).toString("hex"), popupWins: new Map(),
     restores: [], timers: new Set(), warned: new Set(), log,
   };
   const timer = (fn, ms) => {
@@ -197,7 +210,14 @@ async function owtrayPayload(cfg) {
   });
   override(wm, "createControlPanelWindow", (orig) => function (opts) {
     const exists = this.controlPanelWindow && !this.controlPanelWindow.isDestroyed();
-    const p = orig.apply(this, arguments);
+    // A popup "Start meeting" click runs the app's own Take notes path, which
+    // opens the panel with plain options; while that click is in flight the
+    // panel is created or kept hidden exactly as for a tray start.
+    if (S.popupHidden && !(opts && opts[HIDDEN])) {
+      opts = Object.assign({}, opts, { activate: false, [HIDDEN]: true });
+      log("popup start: panel kept hidden");
+    }
+    const p = orig.call(this, opts);
     // The original creates the window and arms its 10 s "show anyway" timer
     // synchronously; cancelling it here keeps a tray-created panel hidden.
     if (opts && opts[HIDDEN] && !exists) {
@@ -317,8 +337,184 @@ async function owtrayPayload(cfg) {
     }
   };
 
+  // ------------------------------------------------------------------ popup: "Start meeting" button
+  // Runs in the popup's renderer (main world, where the preload's electronAPI
+  // lives). Adds one pill next to "Take notes", styled with that button's own
+  // classes, and keeps it there across React re-renders. A click calls the same
+  // IPC as Take notes ("start", with the linked note if there is one) plus a
+  // per-install token, so main runs the identical start with windows hidden.
+  const POPUP_JS = `(NONCE, LABEL) => {
+    const K = "__owtrayPopup", ID = "owtray-start-meeting";
+    const prev = window[K];
+    if (prev && prev.nonce === NONCE) { prev.ensure(); return { ok: true, already: true }; }
+    if (prev) { try { prev.teardown(); } catch (_) {} }
+    const st = { nonce: NONCE, busy: false, gone: false, obs: null };
+    const api = () => window.electronAPI || {};
+    const find = () => {
+      const card = document.querySelector('[data-meeting-region="card"]');
+      const compound = card && card.querySelector(".meeting-folder-compound");
+      const take = compound && compound.querySelector(":scope > button");
+      return compound && take && compound.parentElement ? { compound, take, row: compound.parentElement } : null;
+    };
+    const setLabel = (b, t) => { if (b.textContent !== t) b.textContent = t; };
+    const ensure = () => {
+      if (st.gone) return false;
+      const r = find();
+      let wrap = document.getElementById(ID);
+      if (!r) return false;
+      if (!wrap || wrap.parentElement !== r.row || wrap.nextElementSibling !== r.compound) {
+        if (wrap) wrap.remove();
+        wrap = document.createElement("div");
+        wrap.id = ID;
+        wrap.className = String(r.compound.className).split(/\\s+/).filter((c) => c && c !== "meeting-folder-compound").join(" ");
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = r.take.className;
+        b.textContent = LABEL;
+        b.addEventListener("click", (e) => { e.stopPropagation(); click(b); });
+        wrap.appendChild(b);
+        r.row.insertBefore(wrap, r.compound);
+      }
+      const b = wrap.firstElementChild;
+      const dis = st.busy || !!r.take.disabled;
+      if (b.disabled !== dis) b.disabled = dis;
+      return true;
+    };
+    const click = async (b) => {
+      if (st.busy) return;
+      st.busy = true; setLabel(b, "Starting…"); ensure();
+      let res = null;
+      try {
+        const data = await api().getMeetingNotificationData();
+        if (!data || !data.detectionId) throw new Error("no prompt data");
+        const opts = {};
+        try {
+          const d = await api().getMeetingNotificationDestination();
+          if (d && d.success === true && d.value && d.value.existingNote) opts.existingNote = d.value.existingNote;
+        } catch (_) {}
+        opts.owtrayHidden = NONCE;
+        res = await api().meetingNotificationRespond(data.detectionId, "start", opts);
+      } catch (e) { res = { success: false, code: String(e && e.message || e) }; }
+      if (res && res.success === true) { setLabel(b, "Started"); return; }
+      console.warn("owtray: popup start failed", res && res.code);
+      setLabel(b, "Failed");
+      setTimeout(() => { st.busy = false; setLabel(b, LABEL); if (res && /^POLICY_/.test(String(res.code))) teardown(); else ensure(); }, 2500);
+    };
+    const teardown = () => {
+      st.gone = true;
+      if (st.obs) st.obs.disconnect();
+      const w = document.getElementById(ID); if (w) w.remove();
+      if (window[K] === st) delete window[K];
+    };
+    st.ensure = ensure; st.teardown = teardown;
+    st.obs = new MutationObserver(() => { try { ensure(); } catch (_) {} });
+    st.obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled"] });
+    window[K] = st;
+    return { ok: true, present: ensure() };
+  }`;
+  const POPUP_LABEL = "Start meeting";
+
+  const popupRun = (wc, js) => Promise.race([
+    wc.executeJavaScript(js, true),
+    new Promise((r) => timer(() => r({ ok: false, why: "renderer timeout" }), 5000)),
+  ]);
+  const popupApply = (win, why) => {
+    if (!S.active || !win || win.isDestroyed()) return;
+    const owner = wm._meetingNotificationOwner;
+    if (owner && owner.window === win && owner.prompt && owner.prompt.recordingRefusal) {
+      log("popup: recording refused by policy for this prompt; button not added");
+      return;
+    }
+    const wc = win.webContents;
+    popupRun(wc, "(" + POPUP_JS + ")(" + JSON.stringify(S.popupNonce) + "," + JSON.stringify(POPUP_LABEL) + ")")
+      .then((r) => {
+        if (!r || !r.ok) { log("popup: script did not run; popup unchanged", { why, r: safe(r) }); return; }
+        // The card renders after the prompt data arrives; check once it should be up.
+        timer(() => {
+          if (!S.active || win.isDestroyed()) return;
+          popupRun(wc, "!!document.getElementById('owtray-start-meeting')").then((present) => {
+            if (present) log("popup: 'Start meeting' button present", { why });
+            else log("popup: card layout not found ('Take notes' button / .meeting-folder-compound); popup left unchanged", { why });
+          }).catch(() => {});
+        }, 2500);
+      })
+      .catch((e) => log("popup: inject failed; popup unchanged", { why, error: String(e && e.message || e) }));
+  };
+  const popupAttach = (win) => {
+    if (!S.popupEnabled || !S.active || !win || win.isDestroyed() || S.popupWins.has(win)) return;
+    const wc = win.webContents;
+    const onLoad = () => popupApply(win, "load");
+    const onClosed = () => S.popupWins.delete(win);
+    wc.on("did-finish-load", onLoad); // also re-applies after a reload
+    win.once("closed", onClosed);
+    S.popupWins.set(win, { wc, onLoad, onClosed });
+    if (!wc.isLoading()) popupApply(win, "existing");
+  };
+
+  if (S.popupEnabled) {
+    override(wm, "showMeetingNotification", (orig) => function () {
+      const p = orig.apply(this, arguments);
+      // The original creates its BrowserWindow synchronously before its first await.
+      try { popupAttach(this.notificationWindow); } catch (e) { log("popup attach threw", { error: String(e) }); }
+      return p;
+    });
+
+    override(eng, "handleNotificationResponse", (orig) => function (detectionId, action, options, owner) {
+      if (!options || typeof options !== "object" || !("owtrayHidden" in options)) return orig.apply(this, arguments);
+      const clean = Object.assign({}, options);
+      delete clean.owtrayHidden;
+      if (!S.active || options.owtrayHidden !== S.popupNonce || action !== "start") {
+        log("popup start ignored (stale token or action)", { action });
+        return Promise.resolve({ success: false, code: "INVALID_REQUEST" });
+      }
+      // Take notes already in flight on this card: join it, nothing to hide.
+      if (owner && owner.responsePromise) return orig.call(this, detectionId, action, clean, owner);
+      const token = {};
+      S.popupHidden = token;
+      if (!S.pendingStart) S.pendingStart = token;
+      S.hiddenUntil = Date.now() + 60000;
+      refresh();
+      log("popup start requested (Take notes path, windows hidden)");
+      let p;
+      try { p = orig.call(this, detectionId, action, clean, owner); } catch (e) { p = Promise.reject(e); }
+      return Promise.resolve(p).then((res) => {
+        const ok = !!(res && res.success);
+        log(ok ? "popup start: note opened hidden; recording starting" : "popup start failed", ok ? undefined : { code: res && res.code });
+        if (ok && !eng._recordingSession) {
+          waitFor(() => !!eng._recordingSession, 30000).then((live) => {
+            if (live) log("popup start: recording live", { noteId: eng._recordingSession.noteId });
+            else { log("popup start: no recording after 30 s"); notify("Meeting recording did not start. Open OpenWhispr to check."); }
+            if (S.pendingStart === token) { S.pendingStart = null; refresh(); }
+          });
+        } else if (S.pendingStart === token) S.pendingStart = null;
+        if (!ok) S.hiddenUntil = 0;
+        return res;
+      }, (e) => {
+        log("popup start threw", { error: String(e && e.stack || e) });
+        if (S.pendingStart === token) S.pendingStart = null;
+        S.hiddenUntil = 0;
+        return { success: false, code: "START_FAILED" };
+      }).finally(() => {
+        if (S.popupHidden === token) S.popupHidden = null;
+        refresh();
+      });
+    });
+
+    // A popup already on screen when this payload installs.
+    try { popupAttach(wm.notificationWindow); } catch (e) { log("popup attach threw", { error: String(e) }); }
+  }
+
+  const popupDetachAll = () => {
+    for (const [win, h] of S.popupWins) {
+      try { h.wc.removeListener("did-finish-load", h.onLoad); win.removeListener("closed", h.onClosed); } catch (_) {}
+      try { if (!win.isDestroyed()) h.wc.executeJavaScript("window.__owtrayPopup && window.__owtrayPopup.teardown(); true", true).catch(() => {}); } catch (_) {}
+    }
+    S.popupWins.clear();
+  };
+
   S.uninstall = (why) => {
     S.active = false;
+    popupDetachAll();
     for (const t of S.timers) clearTimeout(t);
     S.timers.clear();
     for (const r of S.restores.reverse()) { try { r(); } catch (e) { log("restore step threw", { error: String(e) }); } }
